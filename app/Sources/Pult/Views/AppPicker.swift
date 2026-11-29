@@ -1,10 +1,13 @@
+import AppKit
 import SwiftUI
+import UniformTypeIdentifiers
 
 /// Picking an application, used both for what a scene claims and for what a
 /// key opens. One list, so the two never drift apart.
 struct AppPickerPopover: View {
     @StateObject private var installed = Installed.shared
     @State private var search = ""
+    @State private var pickerError: String?
     /// Bundle IDs already chosen, shown ticked.
     var chosen: Set<String> = []
     let onPick: (Installed.App) -> Void
@@ -59,6 +62,15 @@ struct AppPickerPopover: View {
                 }
             }
 
+            Divider()
+
+            Button(action: browseForApplication) {
+                Label(T("app.picker.browse"), systemImage: "folder")
+                    .font(.appCallout)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .buttonStyle(.pult)
+
             if installed.apps.isEmpty {
                 ProgressView().controlSize(.small)
             }
@@ -66,6 +78,40 @@ struct AppPickerPopover: View {
         .padding(12)
         .frame(width: 340, height: 400)
         .task { installed.load() }
+        .alert(T("app.picker.error.title"), isPresented: Binding(
+            get: { pickerError != nil },
+            set: { if !$0 { pickerError = nil } }
+        )) {
+            Button(T("cancel"), role: .cancel) { pickerError = nil }
+        } message: {
+            Text(pickerError ?? "")
+        }
+    }
+
+    private func browseForApplication() {
+        let panel = NSOpenPanel()
+        panel.allowsMultipleSelection = false
+        panel.canChooseDirectories = false
+        panel.canChooseFiles = true
+        panel.allowedContentTypes = [.applicationBundle, .aliasFile]
+        panel.message = T("app.picker.browse.message")
+        let steamLibrary = URL(fileURLWithPath: NSHomeDirectory())
+            .appending(
+                path: "Library/Application Support/Steam/steamapps/common",
+                directoryHint: .isDirectory
+            )
+        if FileManager.default.fileExists(atPath: steamLibrary.path) {
+            panel.directoryURL = steamLibrary
+        }
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+
+        do {
+            onPick(try installed.add(url))
+        } catch InstalledError.notApplication {
+            pickerError = T("app.picker.invalid")
+        } catch {
+            pickerError = error.localizedDescription
+        }
     }
 }
 

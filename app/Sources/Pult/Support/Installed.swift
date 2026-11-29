@@ -1,5 +1,9 @@
 import AppKit
 
+enum InstalledError: Error {
+    case notApplication
+}
+
 /// The applications on this Mac, with their icons.
 ///
 /// Reading the disk and every Info.plist is not something a view body can do,
@@ -7,6 +11,7 @@ import AppKit
 @MainActor
 final class Installed: ObservableObject {
     static let shared = Installed()
+    private static let additionalAppsKey = "applicationPicker.additionalApps"
 
     struct App: Identifiable, Hashable {
         let name: String
@@ -28,62 +33,126 @@ final class Installed: ObservableObject {
     func load() {
         guard apps.isEmpty, !loading else { return }
         loading = true
+        let additionalAppsKey = Self.additionalAppsKey
 
         Task.detached(priority: .userInitiated) {
-            let found = Installed.scan()
+            let paths = UserDefaults.standard.stringArray(forKey: additionalAppsKey) ?? []
+            let found = Installed.scan(additionalPaths: paths)
             await MainActor.run {
-                self.apps = found
+                self.apps = Self.sorted(Array(Dictionary(
+                    (self.apps + found).map { ($0.bundleID, $0) },
+                    uniquingKeysWith: { _, latest in latest }
+                ).values))
                 self.loading = false
             }
         }
     }
 
-    private nonisolated static func scan() -> [App] {
-        let roots = [
+    private nonisolated static func scan(additionalPaths: [String]) -> [App] {
+        var roots = [
             "/Applications",
             "/System/Applications",
+            "/System/Library/CoreServices/Applications",
             NSHomeDirectory() + "/Applications",
-        ].map { URL(fileURLWithPath: $0) }
+        ].map { URL(fileURLWithPath: $0, isDirectory: true) }
+        roots.append(contentsOf: steamLibraryRoots())
 
         var found: [String: App] = [:]
         let manager = FileManager.default
 
         for root in roots {
-            guard let entries = try? manager.contentsOfDirectory(
+            guard let enumerator = manager.enumerator(
                 at: root,
-                includingPropertiesForKeys: nil
+                includingPropertiesForKeys: [.isAliasFileKey],
+                options: [.skipsPackageDescendants]
             ) else { continue }
 
-            for entry in entries {
-                if entry.pathExtension == "app" {
-                    if let app = read(entry) { found[app.bundleID] = app }
-                    continue
-                }
-                // One level down covers /Applications/Utilities and the like.
-                guard let inner = try? manager.contentsOfDirectory(
-                    at: entry,
-                    includingPropertiesForKeys: nil
-                ) else { continue }
-                for candidate in inner where candidate.pathExtension == "app" {
-                    if let app = read(candidate) { found[app.bundleID] = app }
+            for case let candidate as URL in enumerator {
+                if isApplicationCandidate(candidate) {
+                    if let app = try? read(candidate) { found[app.bundleID] = app }
+                    enumerator.skipDescendants()
                 }
             }
         }
 
-        return found.values.sorted { $0.name.lowercased() < $1.name.lowercased() }
+        for path in additionalPaths {
+            if let app = try? read(URL(fileURLWithPath: path)) {
+                found[app.bundleID] = app
+            }
+        }
+
+        return sorted(Array(found.values))
     }
 
-    private nonisolated static func read(_ url: URL) -> App? {
-        guard let bundle = Bundle(url: url),
+    private nonisolated static func steamLibraryRoots() -> [URL] {
+        let steam = URL(fileURLWithPath: NSHomeDirectory())
+            .appending(
+                path: "Library/Application Support/Steam",
+                directoryHint: .isDirectory
+            )
+        let steamApps = steam.appending(path: "steamapps", directoryHint: .isDirectory)
+        var roots = [steamApps.appending(path: "common", directoryHint: .isDirectory)]
+        let libraryFolders = steamApps.appending(path: "libraryfolders.vdf")
+
+        guard let contents = try? String(contentsOf: libraryFolders, encoding: .utf8),
+              let expression = try? NSRegularExpression(pattern: #""path"\s+"([^"]+)""#)
+        else { return roots }
+
+        let fullRange = NSRange(contents.startIndex..., in: contents)
+        for match in expression.matches(in: contents, range: fullRange) {
+            guard let range = Range(match.range(at: 1), in: contents) else { continue }
+            let path = contents[range].replacingOccurrences(of: "\\\\", with: "\\")
+            roots.append(
+                URL(fileURLWithPath: path, isDirectory: true)
+                    .appending(path: "steamapps/common", directoryHint: .isDirectory)
+            )
+        }
+        return roots
+    }
+
+    private nonisolated static func isApplicationCandidate(_ url: URL) -> Bool {
+        if url.pathExtension == "app" { return true }
+        return (try? url.resourceValues(forKeys: [.isAliasFileKey]).isAliasFile) == true
+    }
+
+    private nonisolated static func read(_ url: URL) throws -> App {
+        let alias = try url.resourceValues(forKeys: [.isAliasFileKey]).isAliasFile ?? false
+        let resolvedURL = alias
+            ? try URL(resolvingAliasFileAt: url, options: [.withoutUI])
+            : url.resolvingSymlinksInPath()
+
+        guard let bundle = Bundle(url: resolvedURL),
               let id = bundle.bundleIdentifier
-        else { return nil }
+        else { throw InstalledError.notApplication }
 
-        let name = (bundle.localizedInfoDictionary?["CFBundleDisplayName"] as? String)
-            ?? (bundle.infoDictionary?["CFBundleDisplayName"] as? String)
-            ?? (bundle.infoDictionary?["CFBundleName"] as? String)
-            ?? url.deletingPathExtension().lastPathComponent
+        let localizedName = bundle.localizedInfoDictionary?["CFBundleDisplayName"] as? String
+        let displayName = bundle.infoDictionary?["CFBundleDisplayName"] as? String
+        let bundleName = bundle.infoDictionary?["CFBundleName"] as? String
+        let fallbackName = resolvedURL.deletingPathExtension().lastPathComponent
+        let name = localizedName ?? displayName ?? bundleName ?? fallbackName
 
-        return App(name: name, bundleID: id, url: url)
+        return App(name: name, bundleID: id, url: resolvedURL)
+    }
+
+    private nonisolated static func sorted(_ apps: [App]) -> [App] {
+        apps.sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+    }
+
+    @discardableResult
+    func add(_ url: URL) throws -> App {
+        let app = try Self.read(url)
+        var paths = UserDefaults.standard.stringArray(forKey: Self.additionalAppsKey) ?? []
+        paths.removeAll { $0 == app.url.path }
+        paths.append(app.url.path)
+        UserDefaults.standard.set(paths, forKey: Self.additionalAppsKey)
+
+        apps = Self.sorted(
+            Array(Dictionary(
+                (apps + [app]).map { ($0.bundleID, $0) },
+                uniquingKeysWith: { _, latest in latest }
+            ).values)
+        )
+        return app
     }
 
     func icon(for app: App) -> NSImage {

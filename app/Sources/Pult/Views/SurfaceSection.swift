@@ -287,6 +287,28 @@ private struct KnobRow: View {
 
     private var isSet: Bool { surface.values[knob.name] != nil }
 
+    private func setPair(slot: Int, value: Double) {
+        var pair: [Double] = [knob.min, knob.min]
+        if let current = surface.pair(knob.name) {
+            if current.count > 0 {
+                pair[0] = current[0]
+            }
+            if current.count > 1 {
+                pair[1] = current[1]
+            }
+        } else if let preset = knob.presetPair {
+            if preset.count > 0 {
+                pair[0] = preset[0]
+            }
+            if preset.count > 1 {
+                pair[1] = preset[1]
+            }
+        }
+        let lower = Swift.max(value, knob.min)
+        pair[slot] = Swift.min(lower, knob.max)
+        edit { surface in surface.set(knob.name, pair: pair) }
+    }
+
     var body: some View {
         ActionCard(knob.label, symbol: symbol, detail: knob.detail) {
             HStack(spacing: 8) {
@@ -370,12 +392,7 @@ private struct KnobRow: View {
                                 ?? knob.presetPair?[safe: slot]
                                 ?? knob.min
                         },
-                        set: { value in
-                            var pair = surface.pair(knob.name) ?? knob.presetPair ?? [knob.min, knob.min]
-                            while pair.count < 2 { pair.append(knob.min) }
-                            pair[slot] = Swift.min(Swift.max(value, knob.min), knob.max)
-                            edit { surface in surface.set(knob.name, pair: pair) }
-                        }
+                        set: { value in setPair(slot: slot, value: value) }
                     ), format: .number)
                     .textFieldStyle(.roundedBorder)
                     .font(.appCallout.monospacedDigit())
